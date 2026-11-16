@@ -25,14 +25,14 @@
       "category": "İletişim / Bilgi",
       "status": "sent",
       "current_step": 0,
-      "step1_sent_at": "2026-11-03T10:27:04.545Z",
+      "step1_sent_at": "2026-11-16T14:45:00.524Z",
       "step2_due_at": null,
       "step2_sent_at": null,
       "step3_due_at": null,
       "step3_sent_at": null,
       "last_error": null,
       "created_at": "2026-11-03 10:27:04",
-      "updated_at": "2026-11-03T10:27:04.545Z"
+      "updated_at": "2026-11-16T14:45:00.524Z"
     },
     {
       "id": 8,
@@ -177,7 +177,25 @@
       "pdf_clicked_at": "2026-11-04T11:59:53.880Z",
       "clicked_catalogue": "Nil Home Bedding Collection",
       "tracking_id": "trk_mw224woz_53fa4n"
+    },
+    {
+      "id": 14,
+      "lead_id": 7,
+      "email": "frkn2210@gmail.com",
+      "step": 1,
+      "subject": "Discover Nil Home | Your Home Textile Manufacturing Partner in Türkiye",
+      "attachment_name": "Katalog Kitapçıkları",
+      "status": "success",
+      "error_message": null,
+      "sent_at": "2026-11-16 14:44:56",
+      "opened": 0,
+      "opened_at": null,
+      "open_count": 0,
+      "pdf_clicked": 0,
+      "pdf_clicked_at": null,
+      "clicked_catalogue": null,
+      "tracking_id": "trk_mwjdkkab_0v1nw1"
     }
   ],
-  "updated_at": "2026-11-04T17:22:45.500Z"
+  "updated_at": "2026-11-16T14:45:00.526Z"
 }
