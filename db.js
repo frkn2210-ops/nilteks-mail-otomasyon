@@ -314,30 +314,37 @@ async function logEmail(lead_id, email, step, subject, attachment_name, status, 
   return res;
 }
 
-// 1. E-Posta Okundu Olarak İşle (Akıllı ID ve Tracking UUID Desteği)
+// 1. E-Posta Okundu Olarak İşle (Akıllı ID ve Tracking UUID Desteği + 12sn Anti-Tarayıcı Koruması)
 async function recordEmailOpen(identifier) {
   await ensureReady();
   if (!identifier) return;
-  const now = new Date().toISOString();
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
   const isNum = Number.isInteger(Number(identifier)) && Number(identifier) > 0;
-  
-  if (isNum) {
-    await run(`
-      UPDATE email_logs 
-      SET opened = 1, 
-          opened_at = COALESCE(opened_at, ?), 
-          open_count = COALESCE(open_count, 0) + 1 
-      WHERE id = ? OR tracking_id = ?
-    `, [now, identifier, String(identifier)]);
-  } else {
-    await run(`
-      UPDATE email_logs 
-      SET opened = 1, 
-          opened_at = COALESCE(opened_at, ?), 
-          open_count = COALESCE(open_count, 0) + 1 
-      WHERE tracking_id = ?
-    `, [now, String(identifier)]);
+
+  // Gönderimden sonraki ilk 12 saniye içindeki otomatik güvenlik taramalarını filtrele
+  const existing = isNum
+    ? await get('SELECT id, sent_at FROM email_logs WHERE id = ? OR tracking_id = ?', [identifier, String(identifier)])
+    : await get('SELECT id, sent_at FROM email_logs WHERE tracking_id = ?', [String(identifier)]);
+
+  if (!existing) return;
+
+  if (existing.sent_at) {
+    const rawTs = String(existing.sent_at);
+    const isoTs = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T') + 'Z';
+    const sentMs = Date.parse(isoTs);
+    if (!Number.isNaN(sentMs) && (nowMs - sentMs) >= 0 && (nowMs - sentMs) < 12000) {
+      return;
+    }
   }
+
+  await run(`
+    UPDATE email_logs 
+    SET opened = 1, 
+        opened_at = COALESCE(opened_at, ?), 
+        open_count = COALESCE(open_count, 0) + 1 
+    WHERE id = ?
+  `, [now, existing.id]);
 
   persistToRemoteStore().catch(() => {});
 }

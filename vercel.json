@@ -3,10 +3,12 @@
   "cleanUrls": true,
   "functions": {
     "api/**/*.js": {
-      "includeFiles": "data/**"
+      "includeFiles": "{data/**,public/catalogues/covers/**}"
     }
   },
   "rewrites": [
+    { "source": "/catalogues/doc/:catId/:trackingId", "destination": "/api/doc/:catId/:trackingId" },
+    { "source": "/catalogues/img/:trackingId", "destination": "/api/img/:trackingId" },
     { "source": "/catalogues/view/:filename", "destination": "/catalogues/pdf/:filename" },
     { "source": "/api/(.*)", "destination": "/api/[...slug]" }
   ],

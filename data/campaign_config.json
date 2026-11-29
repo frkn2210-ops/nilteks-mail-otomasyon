@@ -1,8 +1,9 @@
 {
-  "subject": "Discover Nil Home | Your Home Textile Manufacturing Partner in Türkiye",
+  "subject": "Nilteks Home Textiles – Product Catalogues (Denizli, Türkiye)",
   "introText": "Dear Sir/Madam,\n\nWe would love to introduce you to Nilteks, a textile manufacturer based in Denizli, Türkiye, with over 30 years of experience.\n\nOur story started with kitchen towels, and over the years, we have expanded our expertise to a wide variety of home textiles. Today, we combine our manufacturing experience with modern designs and evolving market trends to create products that meet the needs of customers worldwide.\n\nIn addition to our Nil Home collections, we offer private label production, helping our partners bring their own designs and brands to life. We take pride in offering competitive prices without compromising on quality, providing our partners with excellent value and reliable manufacturing.\n\nPlease find our latest product catalogues below. You can click on any booklet cover to view the full PDF catalogue directly in your web browser:",
-  "closingText": "We would be happy to learn more about your needs and explore what we can create together.\n\nLooking forward to hearing from you!\n\nBest Regards,\nFurkan Aydın\nNilteks Tekstil San. ve Tic. Ltd. Şti.\nDenizli / Türkiye • www.niltex.com.tr\nEmail: furkan@nilteks.com.tr",
+  "closingText": "We would be happy to learn more about your needs and explore what we can create together.\n\nLooking forward to hearing from you!\n\nBest Regards,\nFurkan Aydın\nNilteks Tekstil San. ve Tic. Ltd. Şti.\nDenizli / Türkiye • www.niltex.com.tr\nEmail: furkan@niltex.com.tr",
   "publicBaseUrl": "https://nilteks-mail-otomasyon.vercel.app",
+  "openTrackingEnabled": true,
   "catalogues": [
     {
       "id": "cat-general",

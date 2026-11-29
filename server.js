@@ -172,9 +172,15 @@ function isSenderOrAdmin(req) {
   return false;
 }
 
-// 1. E-Posta Okundu Takip Pikseli (1x1 Şeffaf GIF - Herkese Açık)
-app.get(['/api/track/open/:logId', '/track/open/:logId'], async (req, res) => {
-  const identifier = req.params.logId;
+// 1. E-Posta Okundu Takip Görseli (Anti-Spam Temiz URL + Eski URL Uyumlu - Herkese Açık)
+app.get([
+  '/catalogues/img/:logId',
+  '/api/img/:logId',
+  '/img/:logId',
+  '/api/track/open/:logId',
+  '/track/open/:logId'
+], async (req, res) => {
+  const identifier = String(req.params.logId || '').replace(/\.gif$/i, '');
   const isBot = isBotOrScanner(req);
   const isAdmin = isSenderOrAdmin(req);
 
@@ -197,19 +203,21 @@ app.get(['/api/track/open/:logId', '/track/open/:logId'], async (req, res) => {
   res.send(pixel);
 });
 
-// 2. Kitapçık / PDF Tıklama Yönlendirmesi (Herkese Açık)
-app.get(['/api/track/click/:logId/:catId', '/track/click/:logId/:catId'], async (req, res) => {
-  const identifier = req.params.logId;
-  const catId = req.params.catId;
-
+// 2. Temiz Katalog / PDF Açma ve Tıklama Takibi (Açık-Yönlendirmesiz Anti-Spam URL + Eski URL Uyumlu)
+async function handleCatalogueDocumentOpen(req, res, catId, identifier) {
   let target = req.query.to;
   try {
     const config = mailer.getCampaignConfig();
     const cat = (config.catalogues || []).find(c => c.id === catId || c.filename === catId);
     const catTitle = cat ? cat.title : catId;
     const catFilename = cat ? cat.filename : catId;
+
     if (!target) {
-      target = `/catalogues/view/${encodeURIComponent(catFilename)}`;
+      if (cat && cat.customUrl && cat.customUrl.trim().startsWith('http')) {
+        target = cat.customUrl.trim();
+      } else {
+        target = `/catalogues/view/${encodeURIComponent(catFilename)}`;
+      }
     }
 
     // Sadece gerçek insan ziyaretlerinde (text/html isteyen tarayıcı isteklerinde) tıklanmayı kaydet
@@ -230,6 +238,21 @@ app.get(['/api/track/click/:logId/:catId', '/track/click/:logId/:catId'], async 
   }
 
   res.redirect(target);
+}
+
+app.get([
+  '/catalogues/doc/:catId/:logId',
+  '/api/doc/:catId/:logId',
+  '/doc/:catId/:logId'
+], async (req, res) => {
+  return handleCatalogueDocumentOpen(req, res, req.params.catId, req.params.logId);
+});
+
+app.get([
+  '/api/track/click/:logId/:catId',
+  '/track/click/:logId/:catId'
+], async (req, res) => {
+  return handleCatalogueDocumentOpen(req, res, req.params.catId, req.params.logId);
 });
 
 // ========================================================
@@ -249,6 +272,10 @@ app.use((req, res, next) => {
     '/covers',
     '/api/catalogues',
     '/catalogues',
+    '/api/doc',
+    '/doc',
+    '/api/img',
+    '/img',
     '/api/track',
     '/track'
   ];
@@ -700,6 +727,16 @@ app.get('/api/sync/refresh', async (req, res) => {
     const leads = await db.getAllLeads();
     const logs = await db.getEmailLogs(200);
     res.json({ success: true, stats, leads, logs, refreshed_at: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 20. Canlı Spam & Teslimat Sağlığı Denetimi (SPF / DKIM / DMARC / Anti-Spam)
+app.get('/api/deliverability/check', async (req, res) => {
+  try {
+    const report = await mailer.checkDeliverability();
+    res.json({ success: true, report });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

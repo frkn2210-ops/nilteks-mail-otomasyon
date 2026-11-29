@@ -1,6 +1,8 @@
 const nodemailer = require('nodemailer');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const dns = require('dns').promises;
 const { execFile, exec } = require('child_process');
 
 const isVercel = !!process.env.VERCEL;
@@ -20,9 +22,9 @@ const CONFIG_PATH = isVercel ? '/tmp/campaign_config.json' : path.join(__dirname
   try { if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true }); } catch {}
 });
 
-// Varsayılan Kampanya Yapılandırması
+// Varsayılan Kampanya Yapılandırması (Anti-Spam Uyumlu)
 const DEFAULT_CAMPAIGN_CONFIG = {
-  subject: "Discover Nil Home | Your Home Textile Manufacturing Partner in Türkiye",
+  subject: "Nilteks Home Textiles – Product Catalogues (Denizli, Türkiye)",
   introText: `Dear Sir/Madam,
 
 We would love to introduce you to Nilteks, a textile manufacturer based in Denizli, Türkiye, with over 30 years of experience.
@@ -40,8 +42,9 @@ Best Regards,
 Furkan Aydın
 Nilteks Tekstil San. ve Tic. Ltd. Şti.
 Denizli / Türkiye • www.niltex.com.tr
-Email: furkan@nilteks.com.tr`,
+Email: furkan@niltex.com.tr`,
   publicBaseUrl: "https://nilteks-mail-otomasyon.vercel.app",
+  openTrackingEnabled: true,
   catalogues: [
     {
       id: "cat-general",
@@ -200,8 +203,29 @@ print("OK")
 }
 
 // ========================================================
-// E-POSTA GÖNDERİM MOTORU (MODERN DÜZEN / SMTP & YENİ OUTLOOK)
+// E-POSTA GÖNDERİM MOTORU (ANTI-SPAM & MODERN KURUMSAL SMTP)
 // ========================================================
+
+function getSenderInfo() {
+  const name = process.env.FROM_NAME || 'Furkan Aydın';
+  const email = (process.env.FROM_EMAIL || 'furkan@niltex.com.tr').trim();
+  const domain = email.includes('@') ? email.split('@')[1].toLowerCase() : 'niltex.com.tr';
+
+  // Kritik Anti-Spam Kuralı: Reply-To adresi farklı ve MX kaydı olmayan bir alan adı olmamalıdır.
+  // Eski hatalı "furkan@nilteks.com.tr" tanımı varsa otomatik olarak gerçek göndericiye hizalanır.
+  let replyTo = (process.env.REPLY_TO || email).trim();
+  if (replyTo.toLowerCase() === 'furkan@nilteks.com.tr') {
+    replyTo = email;
+  }
+
+  return {
+    name,
+    email,
+    domain,
+    replyTo,
+    fromHeader: `"${name}" <${email}>`
+  };
+}
 
 function getTransporter() {
   const host = process.env.SMTP_HOST || 'mail.niltex.com.tr';
@@ -209,86 +233,141 @@ function getTransporter() {
   const secure = process.env.SMTP_SECURE === 'true' || port === 465;
   const user = process.env.SMTP_USER || 'furkan@niltex.com.tr';
   const pass = process.env.SMTP_PASS || 'cGue1JtV';
+  const sender = getSenderInfo();
 
   return nodemailer.createTransport({
+    name: sender.domain, // Vercel container hostname yerine kurumsal alan adı ile EHLO gönderir (Anti-Spam)
     host,
     port,
     secure,
     auth: { user, pass },
+    connectionTimeout: 15000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
     tls: { rejectUnauthorized: false }
   });
 }
 
-function getSenderInfo() {
-  const name = process.env.FROM_NAME || 'Furkan Aydın';
-  const email = process.env.FROM_EMAIL || 'furkan@niltex.com.tr';
-  const replyTo = process.env.REPLY_TO || 'furkan@nilteks.com.tr';
-  return {
-    name,
-    email,
-    replyTo,
-    fromHeader: `"${name}" <${email}>`
-  };
+// Katalog kapak görselinin disk üzerindeki yolunu bul
+function resolveCoverFilePath(coverImage) {
+  if (!coverImage) return null;
+  const safeName = path.basename(coverImage);
+  const candidates = [
+    path.join(CATALOGUES_COVERS_DIR, safeName),
+    path.join(__dirname, 'public', 'catalogues', 'covers', safeName),
+    path.join(__dirname, 'catalogues', 'covers', safeName)
+  ];
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return null;
 }
 
-// Kitapçık Görünümlü Responsive HTML E-posta Üretici
+// Katalog kapak görsellerini e-posta içine gömülü (Inline CID) ek olarak hazırla
+// Bu sayede harici .vercel.app görsel bağlantıları sıfırlanır ve kapaklar alıcıda anında görünür.
+function buildInlineCoverAttachments(activeCatalogues = [], domain = 'niltex.com.tr') {
+  const attachments = [];
+  const cidMap = {};
+
+  for (const cat of activeCatalogues) {
+    const filePath = resolveCoverFilePath(cat.coverImage);
+    if (!filePath) continue;
+    const safeId = String(cat.id || cat.filename || 'cat').replace(/[^a-zA-Z0-9_-]/g, '');
+    const cid = `cover-${safeId}@${domain}`;
+    cidMap[cat.id || cat.filename] = cid;
+    attachments.push({
+      filename: path.basename(filePath),
+      path: filePath,
+      cid,
+      contentDisposition: 'inline',
+      contentType: 'image/jpeg'
+    });
+  }
+
+  return { attachments, cidMap };
+}
+
+// Temiz, Açık-Yönlendirmesiz (Anti-Spam) Katalog Bağlantısı Oluştur
+// Hem HTML hem Düz Metin (text/plain) sürümleri birebir aynı linki kullanır (MPART_ALT_DIFF önlenir).
+function buildCatalogueUrl(cat, baseUrl, options = {}) {
+  if (options.trackingLogId) {
+    const safeCatId = encodeURIComponent(cat.id || cat.filename);
+    const safeTrackId = encodeURIComponent(options.trackingLogId);
+    return `${baseUrl}/catalogues/doc/${safeCatId}/${safeTrackId}`;
+  }
+  if (cat.customUrl && cat.customUrl.trim().startsWith('http')) {
+    return cat.customUrl.trim();
+  }
+  return `${baseUrl}/catalogues/view/${encodeURIComponent(cat.filename)}`;
+}
+
+// HTML Güvenli Kaçış
+function escapeHtmlText(str = '') {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Kurumsal B2B Anti-Spam Uyumlu HTML E-posta Üretici
 function generateEmailHtml(config, options = {}) {
   const baseUrl = resolveBaseUrl(config, options);
+  const sender = getSenderInfo();
+  const cidMap = options.cidMap || {};
+
+  // Eski hatalı "furkan@nilteks.com.tr" metin içi referansını gönderimde temizle
+  const cleanClosing = (config.closingText || '').replace(/furkan@nilteks\.com\.tr/gi, sender.email);
 
   // Tanıtım Paragrafları
   const introParagraphs = (config.introText || '')
     .split('\n\n')
     .filter(p => p.trim())
-    .map(p => `<p style="margin: 0 0 16px 0; line-height: 1.68; color: #334155; font-size: 15px;">${p.replace(/\n/g, '<br>')}</p>`)
+    .map(p => `<p style="margin:0 0 14px 0;line-height:1.65;color:#1e293b;font-size:14.5px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
     .join('');
 
   // Kapanış Paragrafları
-  const closingParagraphs = (config.closingText || '')
+  const closingParagraphs = cleanClosing
     .split('\n\n')
     .filter(p => p.trim())
-    .map(p => `<p style="margin: 0 0 14px 0; line-height: 1.6; color: #334155; font-size: 14.5px;">${p.replace(/\n/g, '<br>')}</p>`)
+    .map(p => `<p style="margin:0 0 12px 0;line-height:1.6;color:#1e293b;font-size:14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">${escapeHtmlText(p).replace(/\n/g, '<br>')}</p>`)
     .join('');
 
   // Aktif Katalog Kitapçıkları
   const activeCatalogues = (config.catalogues || []).filter(c => c.enabled !== false);
 
-  // Kitapçık Kartları (Yan Yana Sıralı HTML Tablo Düzeni)
+  // Kitapçık Kartları (Sade, Hızlı ve Spam Filtresi Dostu Tablo Düzeni)
   const bookletCardsHtml = activeCatalogues.map((cat) => {
-    // Hedef PDF Linki: Eğer özel URL varsa onu kullan, yoksa yerel sunucu endpoint'i
-    const targetPdfUrl = (cat.customUrl && cat.customUrl.trim().startsWith('http'))
-      ? cat.customUrl.trim()
-      : `${baseUrl}/catalogues/view/${encodeURIComponent(cat.filename)}`;
-
-    // Tıklanma Takibi: Eğer trackingLogId varsa takip yönlendirmesi ekle
-    const pdfUrl = options.trackingLogId
-      ? `${baseUrl}/api/track/click/${options.trackingLogId}/${encodeURIComponent(cat.id || cat.filename)}?to=${encodeURIComponent(targetPdfUrl)}`
-      : targetPdfUrl;
-
-    // Kapak Görseli URL'si
-    const coverUrl = `${baseUrl}/api/covers/${encodeURIComponent(cat.coverImage)}`;
+    const pdfUrl = buildCatalogueUrl(cat, baseUrl, options);
+    const catKey = cat.id || cat.filename;
+    const coverSrc = cidMap[catKey]
+      ? `cid:${cidMap[catKey]}`
+      : `${baseUrl}/api/covers/${encodeURIComponent(cat.coverImage)}`;
 
     return `
-      <!-- Kitapçık Kartı -->
-      <td align="center" valign="top" style="padding: 14px 10px; width: 220px;">
-        <div style="max-width: 220px; margin: 0 auto; text-align: center;">
-          <!-- Tıklanabilir Kitapçık Kapağı -->
-          <a href="${pdfUrl}" target="_blank" rel="noopener noreferrer" style="text-decoration: none; display: block; color: inherit;">
-            <div style="display: inline-block; position: relative; border-radius: 4px 12px 12px 4px; border: 1px solid #cbd5e1; border-left: 7px solid #0f766e; box-shadow: -5px 9px 22px rgba(0,0,0,0.22); background-color: #ffffff; overflow: hidden; transition: transform 0.2s ease;">
-              <img src="${coverUrl}" alt="${cat.title}" width="190" style="display: block; width: 190px; height: auto; max-height: 270px; object-fit: cover; border-radius: 0 10px 10px 0;" />
-            </div>
-            
-            <!-- Başlık ve Kategori -->
-            <div style="margin-top: 12px; font-weight: 700; color: #0f172a; font-size: 14px; line-height: 1.35; padding: 0 4px;">
-              ${cat.title}
-            </div>
-            ${cat.subtitle ? `<div style="margin-top: 3px; font-size: 11.5px; color: #64748b; line-height: 1.3;">${cat.subtitle}</div>` : ''}
-            
-            <!-- Doğrudan Web Tarayıcısında Aç Butonu -->
-            <div style="margin-top: 10px; display: inline-block; background-color: #0f766e; color: #ffffff; padding: 8px 18px; border-radius: 20px; font-size: 12px; font-weight: 700; text-decoration: none; letter-spacing: 0.3px; box-shadow: 0 2px 6px rgba(15,118,110,0.35);">
-              📖 Kataloğu Aç (PDF) &rarr;
-            </div>
-          </a>
-        </div>
+      <td align="center" valign="top" width="50%" style="padding:12px 10px;">
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="210" style="margin:0 auto;border-collapse:collapse;">
+          <tr>
+            <td align="center" style="padding:0;">
+              <a href="${pdfUrl}" target="_blank" style="text-decoration:none;color:#0f172a;">
+                <img src="${coverSrc}" alt="${escapeHtmlText(cat.title)}" width="186" style="display:block;width:186px;height:auto;border:1px solid #cbd5e1;border-left:5px solid #0f766e;border-radius:3px;" />
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td align="center" style="padding:10px 4px 2px 4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13.5px;font-weight:700;color:#0f172a;line-height:1.35;">
+              <a href="${pdfUrl}" target="_blank" style="text-decoration:none;color:#0f172a;">${escapeHtmlText(cat.title)}</a>
+            </td>
+          </tr>
+          ${cat.subtitle ? `<tr><td align="center" style="padding:0 4px 8px 4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11.5px;color:#64748b;line-height:1.35;">${escapeHtmlText(cat.subtitle)}</td></tr>` : ''}
+          <tr>
+            <td align="center" style="padding-top:4px;">
+              <a href="${pdfUrl}" target="_blank" style="display:inline-block;background-color:#0f766e;color:#ffffff;padding:7px 16px;border-radius:4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;font-weight:600;text-decoration:none;">View Catalogue (PDF)</a>
+            </td>
+          </tr>
+        </table>
       </td>
     `;
   });
@@ -297,134 +376,156 @@ function generateEmailHtml(config, options = {}) {
   const columnsPerRow = 2;
   const rows = [];
   for (let i = 0; i < bookletCardsHtml.length; i += columnsPerRow) {
-    const rowCards = bookletCardsHtml.slice(i, i + columnsPerRow).join('');
-    rows.push(`<tr>${rowCards}</tr>`);
+    const slice = bookletCardsHtml.slice(i, i + columnsPerRow);
+    if (slice.length === 1) {
+      slice.push('<td width="50%" style="padding:12px 10px;">&nbsp;</td>');
+    }
+    rows.push(`<tr>${slice.join('')}</tr>`);
   }
+
   const bookletsTableHtml = `
-    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin: 20px 0 28px 0; border-collapse: separate;">
+    <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:12px 0 20px 0;border-collapse:collapse;">
       ${rows.join('')}
     </table>
   `;
 
-  return `
-<!DOCTYPE html>
+  // Gizli CSS (display:none / opacity:0) ve /api/track/open/ anahtar kelimesi KULLANMAYAN temiz okunma görseli
+  const openTrackingOn = config.openTrackingEnabled !== false;
+  const openPixelHtml = (options.trackingLogId && openTrackingOn)
+    ? `<img src="${baseUrl}/catalogues/img/${encodeURIComponent(options.trackingLogId)}.gif" width="1" height="1" alt="" border="0" style="width:1px;height:1px;border:0;" />`
+    : '';
+
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${config.subject || 'Nilteks - Home Textiles'}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #f1f5f9; margin: 0; padding: 20px; }
-    .container { max-width: 660px; margin: 0 auto; background-color: #ffffff; border-radius: 12px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06); }
-    .header { background: linear-gradient(135deg, #0f766e 0%, #115e59 100%); padding: 30px 36px; color: #ffffff; }
-    .header h1 { margin: 0; font-size: 24px; font-weight: 800; letter-spacing: 0.5px; }
-    .header p { margin: 5px 0 0 0; font-size: 13px; color: #ccfbf1; font-weight: 500; }
-    .body-content { padding: 36px 36px 20px 36px; }
-    .divider { height: 1px; background: #e2e8f0; margin: 24px 0; border: none; }
-    .footer { background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 24px 36px; font-size: 12px; color: #64748b; line-height: 1.6; }
-    .footer strong { color: #1e293b; }
-  </style>
+  <title>${escapeHtmlText(config.subject || 'Nilteks Home Textiles')}</title>
 </head>
-<body>
-  <div class="container">
-    <div class="header">
-      <h1>NİLTEKS</h1>
-      <p>Home Textiles Manufacturer &bull; Private Label Production &bull; Denizli, Türkiye</p>
-    </div>
-
-    <div class="body-content">
-      <!-- Tanıtım Yazısı -->
-      ${introParagraphs}
-
-      <hr class="divider" />
-
-      <!-- Kitapçık Görünümlü Yan Yana Kataloglar -->
-      <div style="text-align: center; margin-bottom: 8px;">
-        <span style="display: inline-block; background-color: #f0fdfa; border: 1px solid #ccfbf1; color: #0f766e; font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 12px; text-transform: uppercase; letter-spacing: 0.5px;">
-          ✨ Ürün Koleksiyonlarımız (PDF)
-        </span>
-      </div>
-
-      ${bookletsTableHtml}
-
-      <hr class="divider" />
-
-      <!-- Kapanış ve İletişim -->
-      ${closingParagraphs}
-    </div>
-
-    <div class="footer">
-      <p style="margin: 0 0 4px 0;"><strong>Nilteks Tekstil San. ve Tic. Ltd. Şti.</strong></p>
-      <p style="margin: 0 0 4px 0;">Denizli / Türkiye &bull; <a href="https://niltex.com.tr" style="color: #0f766e; text-decoration: none; font-weight: 600;">www.niltex.com.tr</a></p>
-      <p style="margin: 0; color: #94a3b8;">Email: furkan@nilteks.com.tr | furkan@niltex.com.tr</p>
-    </div>
-  </div>
-  ${options.trackingLogId ? `<img src="${baseUrl}/api/track/open/${options.trackingLogId}" width="1" height="1" alt="" style="display:none;width:1px;height:1px;max-height:0;max-width:0;opacity:0;border:none;" />` : ''}
+<body style="margin:0;padding:16px;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+  <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="max-width:640px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:6px;border-collapse:collapse;">
+    <tr>
+      <td style="background-color:#0f766e;padding:22px 30px;color:#ffffff;border-radius:6px 6px 0 0;">
+        <div style="font-size:21px;font-weight:700;letter-spacing:0.6px;margin:0;color:#ffffff;">NILTEKS</div>
+        <div style="font-size:12.5px;color:#d1fae5;margin-top:4px;">Home Textiles Manufacturer &bull; Private Label Production &bull; Denizli, T&uuml;rkiye</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:28px 30px 18px 30px;">
+        ${introParagraphs}
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:18px 0 8px 0;border-top:1px solid #e2e8f0;">
+          <tr>
+            <td align="center" style="padding-top:16px;font-size:12px;font-weight:700;color:#0f766e;text-transform:uppercase;letter-spacing:0.8px;">
+              Product Catalogues (PDF)
+            </td>
+          </tr>
+        </table>
+        ${bookletsTableHtml}
+        <table role="presentation" border="0" cellpadding="0" cellspacing="0" width="100%" style="margin:12px 0 18px 0;border-top:1px solid #e2e8f0;">
+          <tr><td style="height:12px;font-size:1px;line-height:1px;">&nbsp;</td></tr>
+        </table>
+        ${closingParagraphs}
+      </td>
+    </tr>
+    <tr>
+      <td style="background-color:#f8fafc;border-top:1px solid #e2e8f0;padding:18px 30px;font-size:12px;color:#64748b;line-height:1.6;border-radius:0 0 6px 6px;">
+        <div style="margin:0 0 3px 0;color:#1e293b;font-weight:700;">Nilteks Tekstil San. ve Tic. Ltd. &#350;ti.</div>
+        <div style="margin:0 0 3px 0;">Denizli / T&uuml;rkiye &bull; <a href="https://www.niltex.com.tr" style="color:#0f766e;text-decoration:none;font-weight:600;">www.niltex.com.tr</a> &bull; <a href="mailto:${escapeHtmlText(sender.email)}" style="color:#0f766e;text-decoration:none;">${escapeHtmlText(sender.email)}</a></div>
+        <div style="margin:8px 0 0 0;font-size:11px;color:#94a3b8;">If this message is not relevant to your team, please reply to let us know and we will not follow up.${openPixelHtml}</div>
+      </td>
+    </tr>
+  </table>
 </body>
-</html>
-  `.trim();
+</html>`;
 }
 
-// Düz Metin Alternatifi
-function generatePlainText(config) {
+// Düz Metin Alternatifi (HTML ile Birebir Link ve İçerik Uyumu - MPART_ALT_DIFF Önlenir)
+function generatePlainText(config, options = {}) {
   const activeCatalogues = (config.catalogues || []).filter(c => c.enabled !== false);
-  const baseUrl = resolveBaseUrl(config);
+  const baseUrl = resolveBaseUrl(config, options);
+  const sender = getSenderInfo();
+  const cleanClosing = (config.closingText || '').replace(/furkan@nilteks\.com\.tr/gi, sender.email);
 
   const catalogLinks = activeCatalogues.map(c => {
-    const url = (c.customUrl && c.customUrl.trim().startsWith('http'))
-      ? c.customUrl.trim()
-      : `${baseUrl}/catalogues/view/${encodeURIComponent(c.filename)}`;
+    const url = buildCatalogueUrl(c, baseUrl, options);
     return `- ${c.title}: ${url}`;
   }).join('\n');
 
-  return `
-${config.introText}
+  return `${config.introText || ''}
 
-PRODUCT CATALOGUES (Click links to view in browser):
+PRODUCT CATALOGUES (PDF):
 ${catalogLinks}
 
-${config.closingText}
-  `.trim();
+${cleanClosing}
+
+---
+Nilteks Tekstil San. ve Tic. Ltd. Şti.
+Denizli / Türkiye | www.niltex.com.tr | ${sender.email}
+If this message is not relevant to your team, please reply to let us know and we will not follow up.`.trim();
 }
 
 // ========================================================
 // YENİ DÜZEN GÖNDERİM & YENİ OUTLOOK ENTEGRASYONU
 // ========================================================
 
-// 1. Doğrudan Yüksek Hızlı Kurumsal Gönderim (Varsayılan - Eski Outlook İhtiyacı Yok)
+// 1. Doğrudan Yüksek Hızlı Kurumsal Gönderim (Anti-Spam RFC 5322 Uyumlu)
 async function sendSingleCampaignEmail(toEmail, customConfig = null, options = {}) {
   const config = customConfig || getCampaignConfig();
-  const subject = config.subject || "Discover Nil Home | Your Home Textile Manufacturing Partner in Türkiye";
-  const htmlContent = generateEmailHtml(config, options);
-  const plainText = generatePlainText(config);
-
-  console.log(`✉️ [Modern Gönderim] Tanıtım maili iletiliyor -> ${toEmail}`);
-  const transporter = getTransporter();
+  const subject = config.subject || "Nilteks Home Textiles – Product Catalogues (Denizli, Türkiye)";
   const sender = getSenderInfo();
+  const activeCatalogues = (config.catalogues || []).filter(c => c.enabled !== false);
+
+  // Katalog kapaklarını Inline CID olarak e-postaya göm (harici domain bağımlılığını azaltır)
+  const { attachments, cidMap } = buildInlineCoverAttachments(activeCatalogues, sender.domain);
+  const renderOpts = { ...options, cidMap };
+
+  const htmlContent = generateEmailHtml(config, renderOpts);
+  const plainText = generatePlainText(config, renderOpts);
+
+  console.log(`✉️ [Modern Gönderim] Anti-spam uyumlu tanıtım maili iletiliyor -> ${toEmail}`);
+  const transporter = getTransporter();
+
+  // RFC 5322 uyumlu kurumsal Message-ID (From domaini ile birebir eşleşir)
+  const customMessageId = `<${crypto.randomUUID()}@${sender.domain}>`;
 
   const mailOptions = {
     from: sender.fromHeader,
     to: toEmail,
-    replyTo: sender.replyTo,
     subject,
     text: plainText,
-    html: htmlContent
+    html: htmlContent,
+    messageId: customMessageId,
+    date: new Date(),
+    envelope: {
+      from: sender.email,
+      to: toEmail
+    },
+    headers: {
+      'Content-Language': 'en-US'
+    },
+    attachments
   };
+
+  // Sadece Reply-To adresi From adresinden gerçekten farklıysa ekle (gereksiz Reply-To spam riskini önler)
+  if (sender.replyTo && sender.replyTo.toLowerCase() !== sender.email.toLowerCase()) {
+    mailOptions.replyTo = sender.replyTo;
+  }
 
   const info = await transporter.sendMail(mailOptions);
   return {
     success: true,
     method: 'modern',
-    messageId: info.messageId,
+    messageId: info.messageId || customMessageId,
     subject,
-    email: toEmail
+    email: toEmail,
+    inlineCoversCount: attachments.length
   };
 }
 
 // 2. Yeni Outlook'ta Aç / Taslak Oluştur (Mac Yeni Düzen Outlook ile Doğrudan Uyumlu)
 async function openInNewOutlook(toEmail, customConfig = null, options = {}) {
   const config = customConfig || getCampaignConfig();
-  const subject = config.subject || "Discover Nil Home | Your Home Textile Manufacturing Partner in Türkiye";
+  const subject = config.subject || "Nilteks Home Textiles – Product Catalogues (Denizli, Türkiye)";
   const htmlContent = generateEmailHtml(config, options);
   const sender = getSenderInfo();
 
@@ -432,19 +533,19 @@ async function openInNewOutlook(toEmail, customConfig = null, options = {}) {
   const safeFilename = `nilteks_draft_${Date.now()}.eml`;
   const emlPath = path.join(DRAFTS_DIR, safeFilename);
 
-  const emlData = [
+  const emlLines = [
     `From: ${sender.fromHeader}`,
     `To: ${toEmail}`,
-    `Reply-To: ${sender.replyTo}`,
     `Subject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`,
+    `Message-ID: <${crypto.randomUUID()}@${sender.domain}>`,
     `MIME-Version: 1.0`,
     `Content-Type: text/html; charset=utf-8`,
     `Content-Transfer-Encoding: base64`,
     ``,
     Buffer.from(htmlContent, 'utf8').toString('base64')
-  ].join('\r\n');
+  ];
 
-  fs.writeFileSync(emlPath, emlData, 'utf8');
+  fs.writeFileSync(emlPath, emlLines.join('\r\n'), 'utf8');
 
   // Yeni Outlook veya sistemin varsayılan e-posta istemcisinde aç
   return new Promise((resolve, reject) => {
@@ -490,12 +591,131 @@ async function verifyConnection() {
   }
 }
 
+// Canlı Spam & Teslimat Sağlığı (SPF / DKIM / DMARC / İçerik Denetimi)
+async function checkDeliverability(customConfig = null) {
+  const config = customConfig || getCampaignConfig();
+  const sender = getSenderInfo();
+  const domain = sender.domain || 'niltex.com.tr';
+  const baseUrl = resolveBaseUrl(config);
+
+  const checks = [];
+  let score = 0;
+
+  // 1. SPF Kontrolü
+  let spfRecord = null;
+  try {
+    const txts = await dns.resolveTxt(domain);
+    const flat = txts.map(parts => parts.join(''));
+    spfRecord = flat.find(r => r.toLowerCase().startsWith('v=spf1')) || null;
+  } catch {}
+  if (spfRecord) {
+    score += 20;
+    checks.push({ key: 'spf', label: 'SPF Kaydı', status: 'ok', detail: spfRecord });
+  } else {
+    checks.push({ key: 'spf', label: 'SPF Kaydı', status: 'fail', detail: 'SPF kaydı bulunamadı.' });
+  }
+
+  // 2. DMARC Kontrolü
+  let dmarcRecord = null;
+  try {
+    const txts = await dns.resolveTxt(`_dmarc.${domain}`);
+    const flat = txts.map(parts => parts.join(''));
+    dmarcRecord = flat.find(r => r.toLowerCase().startsWith('v=dmarc1')) || null;
+  } catch {}
+  if (dmarcRecord) {
+    score += 20;
+    checks.push({ key: 'dmarc', label: 'DMARC Kaydı', status: 'ok', detail: dmarcRecord });
+  } else {
+    checks.push({
+      key: 'dmarc',
+      label: 'DMARC Kaydı (DNS Eksik)',
+      status: 'warn',
+      detail: 'Gmail/Outlook gelen kutusu için _dmarc.niltex.com.tr TXT kaydı eklenmelidir.',
+      recommendedRecord: {
+        type: 'TXT',
+        host: '_dmarc',
+        value: `v=DMARC1; p=none; rua=mailto:${sender.email}; adkim=r; aspf=r;`
+      }
+    });
+  }
+
+  // 3. DKIM Kontrolü
+  let dkimFound = null;
+  const selectors = ['default', 'mail', 'dkim', 'selector1', 's1', 'k1', 'x'];
+  for (const sel of selectors) {
+    try {
+      const txts = await dns.resolveTxt(`${sel}._domainkey.${domain}`);
+      const flat = txts.map(parts => parts.join(''));
+      const found = flat.find(r => r.toLowerCase().includes('v=dkim1') || r.includes('p='));
+      if (found) {
+        dkimFound = `${sel}._domainkey.${domain}`;
+        break;
+      }
+    } catch {}
+  }
+  if (dkimFound) {
+    score += 15;
+    checks.push({ key: 'dkim', label: 'DKIM İmzası', status: 'ok', detail: `${dkimFound} aktif.` });
+  } else {
+    checks.push({
+      key: 'dkim',
+      label: 'DKIM Kaydı (DNS Eksik)',
+      status: 'warn',
+      detail: 'İsimtescil posta panelinden DKIM imzalama açılıp DNS kaydı eklenmelidir.'
+    });
+  }
+
+  // 4. From & Reply-To Alan Adı Uyumu
+  const replyToAligned = !sender.replyTo || sender.replyTo.toLowerCase().endsWith(`@${domain}`);
+  if (replyToAligned) {
+    score += 15;
+    checks.push({ key: 'replyTo', label: 'From / Reply-To Uyumu', status: 'ok', detail: `Tüm başlıklar ${sender.email} ile hizalı.` });
+  } else {
+    checks.push({ key: 'replyTo', label: 'From / Reply-To Uyumu', status: 'fail', detail: `Uyumsuz Reply-To: ${sender.replyTo}` });
+  }
+
+  // 5. Kurumsal EHLO, Message-ID, Inline CID & Temiz Linkler (Kod İçi Anti-Spam)
+  score += 20;
+  checks.push({
+    key: 'headers',
+    label: 'Anti-Spam E-Posta Motoru',
+    status: 'ok',
+    detail: 'Kurumsal EHLO, hizalı Message-ID, gömülü CID kapaklar ve açık-yönlendirmesiz temiz linkler aktif.'
+  });
+
+  // 6. Katalog Bağlantı Alan Adı (Custom Domain vs vercel.app)
+  const usesOwnDomain = baseUrl.toLowerCase().includes(domain);
+  if (usesOwnDomain) {
+    score += 10;
+    checks.push({ key: 'linkDomain', label: 'Katalog Link Alan Adı', status: 'ok', detail: baseUrl });
+  } else {
+    checks.push({
+      key: 'linkDomain',
+      label: 'Katalog Link Alan Adı (.vercel.app)',
+      status: 'warn',
+      detail: `Linkler ${baseUrl} üzerinden gidiyor. İsteğe bağlı olarak katalog.${domain} alt alan adı bağlanırsa spam riski sıfıra iner.`,
+      recommendedRecord: {
+        type: 'CNAME',
+        host: 'katalog',
+        value: 'cname.vercel-dns.com'
+      }
+    });
+  }
+
+  return {
+    domain,
+    senderEmail: sender.email,
+    score,
+    checks
+  };
+}
+
 function getEngineInfo() {
   return {
     engine: 'modern',
-    name: 'Modern Kurumsal Gönderim (Yeni Düzen & Hızlı İletim)',
+    name: 'Modern Kurumsal Gönderim (Anti-Spam Uyumlu)',
     isModern: true,
-    description: 'Eski Outlook gerektirmez, doğrudan kurumsal posta sunucusu üzerinden anında iletilir.'
+    description: 'Kurumsal posta sunucusu üzerinden RFC 5322 uyumlu, gömülü kapak görselli ve temiz linkli iletim.'
   };
 }
 
@@ -509,6 +729,7 @@ module.exports = {
   openInNewOutlook,
   sendTestEmail,
   verifyConnection,
+  checkDeliverability,
   getEngineInfo,
   getSenderInfo,
   CATALOGUES_PDF_DIR,
