@@ -18,7 +18,9 @@ module.exports = async (req, res) => {
   }
 
   let orig = req.headers['x-matched-path'] || req.originalUrl || req.url || '';
-  if (req.query && req.query.slug) {
+  if (req.query && req.query.path) {
+    orig = String(req.query.path);
+  } else if (req.query && req.query.slug) {
     const slugParts = Array.isArray(req.query.slug) ? req.query.slug : [req.query.slug];
     orig = '/api/' + slugParts.join('/');
   }
@@ -27,8 +29,10 @@ module.exports = async (req, res) => {
     req.originalUrl = orig;
   }
 
+  const cleanPath = (orig || '').split('?')[0].replace(/\/+$/, '');
+
   // 1. Direct Login Handler
-  if (orig.includes('/login') && req.method === 'POST') {
+  if (['/api/auth/login', '/auth/login', '/api/login', '/login'].includes(cleanPath) && req.method === 'POST') {
     let body = req.body;
     if (typeof body === 'string') {
       try { body = JSON.parse(body); } catch(e) {}
@@ -58,7 +62,7 @@ module.exports = async (req, res) => {
   }
 
   // 2. Direct Auth Check Handler
-  if (orig.includes('/check')) {
+  if (['/api/auth/check', '/auth/check', '/api/check', '/check'].includes(cleanPath)) {
     const authHeader = req.headers.authorization;
     let token = null;
     if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -88,7 +92,7 @@ module.exports = async (req, res) => {
   }
 
   // 3. Direct Logout Handler
-  if (orig.includes('/logout')) {
+  if (['/api/auth/logout', '/auth/logout', '/api/logout', '/logout'].includes(cleanPath)) {
     return res.status(200).json({
       success: true,
       message: 'Çıkış yapıldı.'
